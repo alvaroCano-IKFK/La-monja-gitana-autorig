@@ -70,6 +70,32 @@ class TwistModule(object):
             current = (cmds.listRelatives(current, parent=True) or [None])[0]
         return False
 
+    @staticmethod
+    def _twist_sign(twist_joint, twist_axis, seg_start, seg_end, inverse_front=False):
+        """
+        +1 si el twist del joint gira en el mismo sentido que el frontTwist
+        del motionPath, -1 si va al reves.
+
+        El rotate{twist_axis} del joint gira alrededor de su eje en mundo. El
+        frontTwist gira alrededor del frontAxis, que sigue la curva (del
+        inicio al final del segmento), o al reves si hay inverseFront. Si los
+        dos ejes apuntan en sentidos opuestos, el mismo giro del pie le llega
+        al motionPath con el signo cambiado.
+        """
+        index = "XYZ".index(twist_axis.upper())
+        matrix = cmds.getAttr(f"{twist_joint}.worldMatrix[0]")
+        axis = matrix[index * 4: index * 4 + 3]
+
+        a = cmds.xform(seg_start, q=True, ws=True, t=True)
+        b = cmds.xform(seg_end, q=True, ws=True, t=True)
+        tangent = [b[k] - a[k] for k in range(3)]
+
+        dot = sum(axis[k] * tangent[k] for k in range(3))
+        if inverse_front:
+            dot = -dot
+
+        return -1.0 if dot < 0 else 1.0
+
     def basic_twist_setup(self, start_joint, mid_joint, end_joint, nonroll_ref=None):
         """
         Monta la cadena non roll y las dos cadenas de twist del segmento.
@@ -216,9 +242,12 @@ class TwistModule(object):
                         front_axis_idx=None, up_axis_idx=None,
                         source_curve=None, nonroll_ref=None,
                         twist_axis="x", inverse_front=False,
-                        create_joints=True):
+                        create_joints=True, auto_twist_sign=True):
         """
         Args:
+            auto_twist_sign (bool): True = el signo del twist se decide
+                midiendo si el eje del joint va en el sentido del hueso (ver
+                _twist_sign). False = la regla antigua: invertir solo en R.
             create_joints (bool): False cuando la extremidad lleva bendies. Los
                 motionPath se crean igual (bendy_module usa el 0, el 2 y el 4
                 como root/mid/tip), pero sin sus cinco joints: los de skin
@@ -355,8 +384,26 @@ class TwistModule(object):
             # en el caballo. Ver twist_axis en el docstring.
             twist_source = f"{twist_start_joint}.rotate{twist_axis}"
 
-            # Inversión matemática del valor de rotación frontTwist para comportamiento de espejo en R
-            if self.side == "R":
+            # SIGNO DEL TWIST
+            # Antes se invertia solo en el lado R. Pero lo que decide el signo
+            # no es el lado: es si el eje del joint (rotateX) apunta en el
+            # mismo sentido que el frontAxis del motionPath. En el brazo L
+            # coinciden, en el R (mirror behaviour) van al reves, y en la
+            # pierna depende de como vengan orientadas las guias. Por eso la
+            # pierna giraba al reves del pie y habia que marcar a mano el
+            # inverseFront. Ahora se mide.
+            if auto_twist_sign:
+                seg_start, seg_end = ((start_joint, mid_joint) if segment_name == "upper"
+                                      else (mid_joint, end_joint))
+                invert = self._twist_sign(twist_start_joint, twist_axis,
+                                          seg_start, seg_end, inverse_front) < 0
+            else:
+                invert = self.side == "R"
+
+            print(f"[TwistModule] {self.side}_{self.name} {segment_name}: twist "
+                  f"{'invertido' if invert else 'directo'}.")
+
+            if invert:
                 md_mirror = NodeCreator(
                         side=self.side, node_type="multiplyDivide", 
                         base_name=self.name, name=f"{segment_name}Mirror", 

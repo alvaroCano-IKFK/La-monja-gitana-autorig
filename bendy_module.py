@@ -14,7 +14,7 @@ Por segmento (upper y lower):
     twist MPA 0 / 2 / 4  ->  root / mid / tip DRV   (llevan posicion, curvature y twist)
     mid DRV              ->  parentConstraint  ->  bendy_CTRL (su grupo)
     bendy_CTRL           ->  parent + scaleConstraint  ->  bendy DRV
-    root / bendy / tip   ->  skinCluster  ->  bendy_CRV y bendyOffset_CRV
+    root / bendy / tip   ->  pointMatrixMult por CV  ->  bendy_CRV y bendyOffset_CRV
     bendy_CRV            ->  5 motionPath  ->  5 joints de salida (_JNT, los de skin)
     bendyOffset_CRV      ->  5 motionPath  ->  5 TRN de up vector
     joints               ->  aimConstraint en cadena (el ultimo mira atras)
@@ -394,7 +394,7 @@ class BendyModule(object):
 
         influences = {"Root": drivers["Root"], "Bendy": bendy_jnt, "Tip": drivers["Tip"]}
         for crv in (curve, offset_curve):
-            self._skin_curve(crv, influences)
+            self._rigid_bind_curve(crv, influences)
 
         # La curva se ve como template (referencia, no seleccionable); la
         # offset solo da direcciones y se esconde.
@@ -422,18 +422,49 @@ class BendyModule(object):
             "aim_end": aim_end,
         }
 
-    def _skin_curve(self, curve, influences):
-        """skinCluster con los pesos de CV_WEIGHTS: cada CV al 100% a uno."""
-        joints = list(influences.values())
-        skin = cmds.skinCluster(*(joints + [curve]), toSelectedBones=True,
-                                name=curve.replace("_CRV", "_SKN"))[0]
+    @staticmethod
+    def _point_by_matrix(point, matrix):
+        """Punto (fila) por matriz 4x4 de Maya (lista de 16, por filas)."""
+        x, y, z = point
+        m = matrix
+        return [x * m[0] + y * m[4] + z * m[8] + m[12],
+                x * m[1] + y * m[5] + z * m[9] + m[13],
+                x * m[2] + y * m[6] + z * m[10] + m[14]]
+
+    def _rigid_bind_curve(self, curve, influences):
+        """
+        Pega cada CV a su influencia (CV_WEIGHTS) con un pointMatrixMult.
+
+        Antes esto era un skinCluster. Como cada CV va al 100% a UNA
+        influencia, el skin no mezcla nada: cada CV solo sigue rigido a su
+        joint. Eso es exactamente
+
+            CV = (posicion de bind en el espacio del joint) * worldMatrix del joint
+
+        y es lo que hace el pointMatrixMult, sin deformer.
+
+        Por que importa: en Maya 2026 el evaluador 'deformer' (GPU Override)
+        se queda colgado con los skinCluster sobre estas curvas y congela la
+        escena en Parallel al seleccionar un control. Sin deformer no hay
+        nada que le toque.
+        """
+        shape = self._shape(curve)
+        label = curve[len(self.prefix) + 1:]
+        label = label[:-4] if label.endswith("_CRV") else label   # upperBendy / upperBendyOffset
 
         for cv, role in self.CV_WEIGHTS.items():
-            target = influences[role]
-            cmds.skinPercent(skin, f"{curve}.cv[{cv}]",
-                             transformValue=[(jnt, 1.0 if jnt == target else 0.0)
-                                             for jnt in joints])
-        return skin
+            jnt = influences[role]
+
+            world = cmds.xform(f"{curve}.cv[{cv}]", q=True, ws=True, t=True)
+            inverse = cmds.getAttr(f"{jnt}.worldInverseMatrix[0]")
+            local = self._point_by_matrix(world, inverse)
+
+            pmm = NodeCreator(side=self.side, node_type="pointMatrixMult",
+                              base_name=self.name, name=label, tag=f"cv{cv}",
+                              parent=None, custom_suffix="PMM").create()
+            cmds.setAttr(f"{pmm}.inPoint", *local)
+            cmds.connectAttr(f"{jnt}.worldMatrix[0]", f"{pmm}.inMatrix")
+            cmds.connectAttr(f"{pmm}.output", f"{shape}.controlPoints[{cv}]")
 
     def _build_outputs(self, seg, segment, curve, offset_curve, aim_vec, up_vec, parent):
         """

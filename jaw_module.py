@@ -52,6 +52,26 @@ class JawModule(object):
     # encima de la matriz del joint de la cabeza y el jaw sale disparado.
     PARENT_UNDER_HEAD_JOINT = True
 
+    # ------------------------------------------------------------------
+    # EL SETUP LOCAL SIGUE A LA CABEZA
+    #
+    # Los *Local_TRN leen una matriz LOCAL del control: solo el delta, para
+    # aislar lo que hace el control de lo que hace el resto del rig. Esta
+    # bien que sea asi, pero entonces NADIE les da la cabeza, y los joints del
+    # jaw van parentConstraint a esos TRN. Un parentConstraint ignora al
+    # padre, asi que da igual de que grupo cuelguen: los joints se quedaban
+    # quietos mientras los controles si seguian a la cabeza.
+    #
+    # Se arregla constriñendo los *Local_OFF al control de la cabeza. El OFF
+    # pone la base (la cabeza) y el TRN el delta encima, que es como funciona
+    # un setup local bien montado.
+    #
+    # OJO si algun dia existen los jawCorner_JNT y las JawPinchLine: esas
+    # curvas sacan su forma de las curvas de la boca, que YA llevan la cabeza.
+    # Si las comisuras empiezan a llevarla tambien, se aplica dos veces.
+    # _attach_local_setup_to_head avisa cuando los encuentra.
+    LOCAL_SETUP_FOLLOWS_HEAD = True
+
     def __init__(self, 
                  jaw_root="jaw_root", 
                  jaw_end="jaw_end", 
@@ -254,6 +274,62 @@ class JawModule(object):
         cmds.connectAttr(f"{local_trn}.worldMatrix[0]", f"{decompose_trn_node}.inputMatrix")
 
         return local_off, local_trn
+
+    def _attach_local_setup_to_head(self, local_offs):
+        """
+        Constriñe los *Local_OFF al control de la cabeza.
+
+        Se usa el head_CTRL y no el head_JNT a proposito: es lo mismo que
+        sigue C_<rig>_faceControls_GRP, asi que el control y la base del joint
+        se mueven con la misma referencia y no se separan nunca.
+
+        mo = True porque el OFF esta colocado en la posicion del _GRP del
+        control, no en la de la cabeza: sin offset se iria al pivote del craneo.
+
+        Idempotente: si el OFF ya tiene un parentConstraint, no se toca.
+        """
+        if not self.LOCAL_SETUP_FOLLOWS_HEAD:
+            return []
+
+        head_ctrl = f"{self.rig_name}_head_CTRL"
+        if not cmds.objExists(head_ctrl):
+            cmds.warning(f"[Jaw] No existe '{head_ctrl}'. Los joints del jaw "
+                         f"NO seguiran a la cabeza. Construye el NeckModule "
+                         f"antes que el jaw.")
+            return []
+
+        # Si existe el camino de la boca, la cabeza ya le llega por ahi.
+        duplicados = [nodo for nodo in
+                      (f"L_{self.rig_name}_jawCorner_JNT",
+                       f"R_{self.rig_name}_jawCorner_JNT")
+                      if cmds.objExists(nodo)]
+        if duplicados:
+            cmds.warning(
+                f"[Jaw] Existen {', '.join(duplicados)}. Esas comisuras "
+                f"skinean las JawPinchLine, que sacan su forma de las curvas "
+                f"de la boca y esas YA llevan la cabeza. Al hacer que los "
+                f"joints del jaw la sigan, las comisuras la aplicaran dos "
+                f"veces. Comprueba la boca despues de construir.")
+
+        constraints = []
+
+        for local_off in local_offs:
+            if not local_off or not cmds.objExists(local_off):
+                continue
+
+            existentes = cmds.listRelatives(local_off, children=True,
+                                            type="parentConstraint") or []
+            if existentes:
+                constraints.append(existentes[0])
+                continue
+
+            constraints.append(
+                cmds.parentConstraint(head_ctrl, local_off, mo=True)[0])
+
+        print(f"[Jaw] Setup local enganchado a {head_ctrl}: "
+              f"{len(constraints)} constraints.")
+
+        return constraints
 
     def _constrain_joint_to_local_trn(self, local_trn, joint):
         """
@@ -1226,6 +1302,10 @@ class JawModule(object):
         #LOS TRN LOCALES CONDUCEN A SUS JOINTS
         self._constrain_joint_to_local_trn(upperJaw_local_trn, jaw_upper_jnt)
         self._constrain_joint_to_local_trn(lowerJaw_local_trn, jaw_lower_jnt)
+
+        #Y EL SETUP LOCAL SIGUE A LA CABEZA, que si no los joints se quedan
+        #quietos mientras los controles se van con ella.
+        self._attach_local_setup_to_head([upperJaw_local_off, lowerJaw_local_off])
 
         # 3. EXPONER LOS NODOS CLAVE
         # Para que el modulo de la boca (u otros) puedan engancharse sin

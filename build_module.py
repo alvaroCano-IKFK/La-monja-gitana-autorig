@@ -661,6 +661,29 @@ class BuildRig(object):
             auto_scapula_driver=self._horse_spine_control("chest"),
             auto_scapula_driver_attr="translateY",
             auto_scapula_axis="X",
+            # DE DONDE SALE LA ROTACION DE LA ESCAPULA al deslizarse:
+            #   "surface" el marco de la NURBS que devuelve el proximityPin
+            #             (tangente y normal del punto). Ya ES la curvatura,
+            #             y es continuo, asi que no puede hacer flip.
+            #   "aim"     un aimConstraint apuntando a la clavicula, con el
+            #             mismo control de up por rotacion.
+            # QUE MANDA EL LOCATOR sobre el control de la escapula:
+            #   "position" solo la posicion. La rotacion sigue llegando por
+            #              jerarquia desde el clavicule_CTRL, que es lo que
+            #              mantiene viva la AUTO ESCAPULA.
+            #   "full"     posicion y rotacion. La rotacion sale de la
+            #              superficie, pero la auto escapula deja de llegar.
+            scapula_slide_channels="full",
+            scapula_rotation="surface",
+            # JOINT DE LA PUNTA DEL HOMBRO.
+            #
+            # El claviculeHip_CTRL ya dirigia la pata pero no deformaba nada:
+            # la carne del hombro solo se podia repartir entre la escapula y
+            # el humero, y el humero se lleva el balanceo entero de la pata.
+            # Con este joint esa zona tiene donde apoyarse sin irse con la
+            # pata. A False, el rig queda como estaba.
+            shoulder_joint=True,
+            pv_mult=1.5,
         )
         leg.build()
 

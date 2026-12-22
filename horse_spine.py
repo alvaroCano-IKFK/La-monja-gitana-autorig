@@ -13,6 +13,10 @@ Rig (completament IK):
                 COG > mid   (su SPC sigue 50% a hip y chest)
   - Spline IK con Advanced Twist (controles hip y chest).
   - Stretch con compensación de escala global (atributo en chest_CTRL).
+    Con stretch=0 la cadena no se alarga: el chest_JNT se planta en su
+    longitud de reposo y el control sigue solo al pasar del limite. Todo lo
+    que deba respetar ese limite (cuello, patas de delante) cuelga del
+    chest_JNT, no del chest_CTRL. Ver chest_follow.
   - Los controles cuelgan del body_CTL (COG), que crea hip_module con su
     pivote movible. build_body=True solo para usar la espina por separado.
   - pelvis_JNT y chest_JNT fuera de la cadena spline.
@@ -46,7 +50,8 @@ class HorseSpine(object):
 
     def __init__(self, name="spine", num_joints=9, up_vector=(0, 1, 0),
                  guide_names=None, root_instance=None, cog_parent=None,
-                 build_body=False, body_parent=None):
+                 build_body=False, body_parent=None,
+                 chest_follow="chain", build_chest_ctrl=True):
         if num_joints < 3:
             raise ValueError("num_joints debe ser >= 3")
         guide_names = tuple(guide_names or self.DEFAULT_GUIDES)
@@ -71,6 +76,32 @@ class HorseSpine(object):
         self.build_body = build_body
         self.body_parent = body_parent      # None -> local_CTL del root
         self.body = None
+
+        #QUI MANA AL JOINT DEL PIT
+        #
+        #  "chain" (per defecte)  el chest_JNT viatja amb el final de la cadena
+        #         spline. Com que la cadena nomes s allarga si el stretch ho
+        #         deixa, amb stretch=0 el joint es planta a la llargada de
+        #         repos i el control continua sol. Amb stretch=1 el joint
+        #         arriba fins al control. Tot el que pengi del JOINT (coll,
+        #         potes de davant) hereta aquest comportament.
+        #
+        #  "ctrl"  el chest_JNT es constreny al chest_CTRL, com abans. El joint
+        #         va SEMPRE amb el control i el stretch no es nota: el que
+        #         pengi del joint tampoc es queda enrere mai.
+        #
+        #El preu de "chain": moure el control del mig deforma la corba i el
+        #final de la cadena es desplaca una mica, aixi que el pit es mou. Es el
+        #comportament correcte d una espina, pero si molesta, "ctrl" el torna
+        #a desacoblar.
+        self.chest_follow = chest_follow
+
+        #CONTROL DEL PIT, a sobre del chest_JNT. Es el equivalent del mainHead
+        #al cap: el spine_chest_CTRL mou la CORBA (i per tant tota l espina),
+        #i aquest nomes mou el pit. Veure _build_chest_control.
+        self.build_chest_ctrl = build_chest_ctrl
+        self.chest_ctrl = None
+        self.chest_ctrl_jnt = None
 
         #Es calcula al build a partir de la llargada de la curva
         self.scale = 1.0
@@ -219,6 +250,71 @@ class HorseSpine(object):
         return self.body
 
     # ------------------------------------------------------------------ #
+    # CONTROL DEL PIT
+    # ------------------------------------------------------------------ #
+    def _build_chest_control(self, chest_jnt, matrix, position,
+                             ctrl_parent, jnt_parent):
+        """
+        Control i joint del PIT, a sobre del chest_JNT de l espina.
+
+        QUE NO ES
+            No es el spine_chest_CTRL. Aquell mou el CV final de la corba, o
+            sigui que deforma tota l espina i fa de final de la cadena spline.
+            Aquest no toca la corba: va a sobre del resultat.
+
+        PER QUE FA FALTA
+            Es el mateix patro que el mainHead al cap. El chest_JNT viatja amb
+            la cadena i respecta el stretch, pero no es pot animar: es la
+            sortida d un solver. Sense un control a sobre, l animador no te on
+            agafar el pit, i tot el que ha de penjar del pit (les potes de
+            davant, el coll) s acaba penjant del spine_chest_CTRL, que es el
+            que es volia evitar.
+
+        COM QUEDA LA CADENA
+            spine_chest_CTRL  mou la corba        -> tota l espina
+              spine_chest_JNT final de la cadena  -> respecta el stretch
+                chestFix_CTL  l anima l animador  -> offset del pit
+                  chestFix_JNT                    -> d aqui pengen potes i coll
+
+            El GRUP del control es constreny al chest_JNT, aixi que hereta el
+            limit del stretch: amb stretch=0 el control es planta amb el joint
+            i les potes es queden amb el cos.
+
+        El nom es el del biped a proposit (chestFix_CTL / chestFix_JNT):
+        build_module ja el busca per aquest nom als space switches i als
+        faciales, i aixi tot allo comenca a funcionar tambe al quadrupede.
+        """
+        rig = self.root_instance.rig_name if self.root_instance else self.name
+        name = "%s_chestFix" % rig
+
+        if cmds.objExists(name + "_CTL"):
+            cmds.warning("[HorseSpine] %s_CTL ja existeix: no es torna a "
+                         "crear." % name)
+            self.chest_ctrl = name + "_CTL"
+            return self.chest_ctrl
+
+        stack = self._ctrl_stack(name, position, ctrl_parent,
+                                 30.0, (0, 0, 1), 17, suffix="CTL")
+
+        #El grup de dalt segueix el JOINT, no el control de l espina: aixi el
+        #control del pit hereta el limit del stretch.
+        cmds.parentConstraint(chest_jnt, stack["grp"], mo=True,
+                              name="%s_follow_PAC" % name)
+
+        jnt = self._joint(name + "_JNT", matrix, jnt_parent, 3.0)
+        cmds.parentConstraint(stack["ctrl"], jnt, mo=True,
+                              name="%s_PAC" % name)
+
+        self.chest_ctrl = stack["ctrl"]
+        self.chest_ctrl_jnt = jnt
+        self.chest_stack = stack
+
+        print("[HorseSpine] Pit: %s -> %s. D aqui han de penjar les potes de "
+              "davant i el coll." % (self.chest_ctrl, jnt))
+
+        return self.chest_ctrl
+
+    # ------------------------------------------------------------------ #
     # BUILD
     # ------------------------------------------------------------------ #
     def build(self):
@@ -363,13 +459,41 @@ class HorseSpine(object):
             cmds.connectAttr(bta + ".output", mdl + ".input2")
             cmds.connectAttr(mdl + ".output", j + ".translateX")
 
-        # --- Pelvis y pecho fuera del spline -----------------------------
-        # pelvis i pit segueixen NOMES els seus controls (posicio i rotacio).
-        # El pit abans nomes rotava amb el control i la posicio la treia del
-        # final del spline, que es desplaca una mica quan es mou el mid:
-        # per aixo les cames de davant es movien.
+        # --- Pelvis y pecho ----------------------------------------------
+        # La pelvis segueix el seu control: es l arrel de l espina i alli no hi
+        # ha stretch que valgui.
         cmds.parentConstraint(hip["ctrl"], pelvis_jnt, mo=True, name=n + "_pelvis_PAC")
-        cmds.parentConstraint(chest["ctrl"], chest_jnt, mo=True, name=n + "_chest_PAC")
+
+        # EL PIT I EL STRETCH
+        #
+        # chest_JNT ja es FILL de joints[-1], el final de la cadena spline. Amb
+        # chest_follow="chain" no se li posa cap constraint: viatja amb la
+        # cadena i prou, que es el que fa que el stretch es noti.
+        #
+        #     stretch 0  la cadena no s allarga, aixi que el joint es planta a
+        #                la llargada de repos i el control continua sol quan
+        #                passa del limit
+        #     stretch 1  la cadena arriba fins al control i el joint tambe
+        #
+        # Abans hi havia un parentConstraint al chest_CTRL i per aixo el joint
+        # anava SEMPRE amb el control: el stretch no es notava enlloc.
+        #
+        # Tot el que ha de respectar el limit (el coll, les potes de davant)
+        # s ha de penjar d aquest JOINT, no del control. Si es penja del
+        # control, el control sempre arriba i el limit no existeix.
+        if self.chest_follow == "chain":
+            print("[HorseSpine] chest_JNT viatja amb la cadena: amb stretch=0 "
+                  "es queda a la llargada de repos i el control va sol.")
+        else:
+            cmds.parentConstraint(chest["ctrl"], chest_jnt, mo=True,
+                                  name=n + "_chest_PAC")
+            print("[HorseSpine] chest_JNT constrenyit al control: el stretch "
+                  "no afecta a qui en pengi.")
+
+        # --- Control del pit, a sobre del chest_JNT -----------------------
+        if self.build_chest_ctrl:
+            self._build_chest_control(chest_jnt, mats[-1], cv_pos[4],
+                                      cog["ctrl"], jnts_grp)
 
         # --- Integracio amb l autorig -------------------------------------
         if self.root_instance is not None:
@@ -384,6 +508,10 @@ class HorseSpine(object):
         self.data = {
             "module": module, "joints": joints, "pelvis": pelvis_jnt,
             "chest_jnt": chest_jnt, "ik": ik, "curve": crv,
+            # El pit animable, a sobre del chest_JNT. Es el que ha de fer de
+            # pare de les potes de davant i del coll.
+            "chest_ctrl": self.chest_ctrl,
+            "chest_ctrl_jnt": self.chest_ctrl_jnt,
             "clusters": clusters,
             "body": self.body,
             "controls": {"cog": cog, "hip": hip, "hipTangent": hip_tan,

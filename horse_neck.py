@@ -94,6 +94,7 @@ class HorseNeck(object):
                  mid_on_surface=True,
                  head=True,
                  head_guide=None,
+                 main_head=True,
                  head_world_space=True,
                  neck_follow=(0.0, 0.5),
                  aim_at_head=True,
@@ -119,6 +120,9 @@ class HorseNeck(object):
         #del final del coll (neck_end)
         self.head = head
         self.head_guide = head_guide
+        # Joint i control EXTRA al mateix lloc que el cap, penjat del seu
+        # control. NO deforma el ribbon: veure _build_main_head.
+        self.main_head = main_head
         # El cap en espai de mon i els controls del coll seguint-lo
         self.head_world_space = head_world_space
         # Quant segueix el cap cada control del coll (base, mig).
@@ -146,6 +150,8 @@ class HorseNeck(object):
         self.uv_pin = None
         self.head_joint = None
         self.head_ctrl = None
+        self.main_head_jnt = None   # el que mou el cap sense tocar el coll
+        self.main_head_ctrl = None
         self.tangent_jnt = None     # joint de la tangent del cap
         self.tangent_ctrl = None
         self.tops = []          # el grup de dalt de cada control del coll
@@ -543,6 +549,59 @@ class HorseNeck(object):
         self.head_ctrl = head_ctrl
         return head_ctrl
 
+    def _build_main_head(self, jnt_parent):
+        """
+        Joint i control EXTRA al mateix lloc que el cap, penjats del head_CTRL.
+
+        PER QUE FA FALTA
+            El head_CTRL mou dues coses alhora: el cap i, a traves del skin de
+            la NURBS, la punta del ribbon. Es el que es vol per animar el coll,
+            pero vol dir que no es pot recol.locar el cap ni retocar una pose
+            sense que el coll el segueixi.
+
+            Aquest joint penja del head_CTRL (o sigui que acompanya tot el que
+            faci el cap) pero NO es influencia del skinCluster del ribbon. Moure
+            el seu control mou el cap i prou: el coll es queda quiet.
+
+        AMB QUIN SKINEJA LA GEOMETRIA DEL CAP
+            Amb AQUEST, no amb el head_JNT. Si el cap va skinejat al head_JNT,
+            el control de mainHead no el mou i el joint no serveix de res.
+            El head_JNT es queda nomes com a influencia del ribbon.
+
+        Va DESPRES del skin de la NURBS a proposit: _skin_surface monta la
+        llista de drivers amb self.joints + head_joint + tangent_jnt, aixi que
+        aquest no hi pot entrar ni per error.
+        """
+        n = self.rig_name
+        if not (self.head_ctrl and self.head_joint):
+            cmds.warning("[HorseNeck] Sense cap: no es crea el mainHead.")
+            return None
+
+        # Mateixa posicio que el cap, i alineat amb el mon com ell: el control
+        # ha de tenir els eixos del mon, no els de la direccio del coll.
+        position = cmds.xform(self.head_joint, q=True, ws=True, t=True)
+
+        cmds.select(clear=True)
+        jnt = cmds.joint(n=f"{n}_mainHead_JNT", p=position)
+        cmds.makeIdentity(jnt, apply=True, t=0, r=1, s=0, n=0)
+        jnt = cmds.parent(jnt, jnt_parent)[0]
+        cmds.select(clear=True)
+
+        ctrl = controlsLibrary.create_control_from_lib(
+            lib_name=self.ctrl_style,
+            final_name=f"{n}_mainHead_CTRL")
+        top = self.group_maker.create_rig_hierarchy(ctrl, jnt)
+        cmds.parent(top, self.head_ctrl)
+
+        cmds.parentConstraint(ctrl, jnt, mo=True, n=f"{jnt}_PAC")
+
+        self.main_head_jnt = jnt
+        self.main_head_ctrl = ctrl
+        print(f"[HorseNeck] mainHead: {ctrl} -> {jnt}. Penja de "
+              f"{self.head_ctrl} i NO deforma el ribbon. Skineja el cap "
+              f"an aquest joint, no al {self.head_joint}.")
+        return jnt
+
     def _link_neck_to_head(self):
         """
         El blend pit/cap al grup d offset de cada control del coll.
@@ -747,6 +806,11 @@ class HorseNeck(object):
 
         # Base + mig + cap + tangent deformen la NURBS
         self._skin_surface()
+
+        # El mainHead, DESPRES del skin: no ha de ser influencia del ribbon.
+        # Es el que permet moure el cap amb el coll quiet.
+        if self.head and self.main_head:
+            self._build_main_head(jnt_grp)
 
         if self.pin_joints:
             self._build_pinned_joints(jnt_grp)

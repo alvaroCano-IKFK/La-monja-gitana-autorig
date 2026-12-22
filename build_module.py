@@ -536,10 +536,13 @@ class BuildRig(object):
                          f"Se salta el cuello.")
             return None
 
+        # El cuello sigue al JOINT del control del pecho (chestFix_JNT), no
+        # al chest_JNT pelado: asi el control del pecho se lleva el cuello
+        # igual que se lleva las patas, y el stretch lo hereda porque el
+        # chestFix cuelga del chest_JNT.
         spine = self.get_module("horse_spine", "C")
-        parent_joint = None
-        if spine is not None:
-            parent_joint = (getattr(spine, "data", None) or {}).get("chest_jnt")
+        data = (getattr(spine, "data", None) or {}) if spine is not None else {}
+        parent_joint = data.get("chest_ctrl_jnt") or data.get("chest_jnt")
 
         if not parent_joint:
             cmds.warning("[Horse Neck] No encuentro el joint del pecho de la "
@@ -577,6 +580,36 @@ class BuildRig(object):
             return control
 
         cmds.warning(f"[Horse] No encuentro el control '{key}' de la espina. "
+                     f"Se usa {fallback}.")
+
+        return fallback
+
+    def _horse_spine_joint(self, key, fallback=None):
+        """
+        Un JOINT de la espina del caballo, pedido a la instancia construida.
+
+        key es "chest_jnt" para las patas de delante y el cuello, "pelvis"
+        para las de detras.
+
+        POR QUE EL JOINT Y NO EL CONTROL
+            El chest_JNT viaja con el final de la cadena spline, asi que
+            respeta el stretch: con stretch=0 se planta en la longitud de
+            reposo y el control sigue solo al pasar del limite. El control no
+            respeta nada, siempre esta donde lo dejes.
+
+            Si las patas cuelgan del CONTROL, el limite no existe: el caballo
+            se estira infinito aunque el stretch este a 0. Colgandolas del
+            JOINT, el cuerpo deja de seguir al control cuando se acaba la
+            espina, que es lo que se quiere.
+        """
+        spine = self.get_module("horse_spine", "C")
+        data = getattr(spine, "data", None) or {}
+        joint = data.get(key)
+
+        if joint and cmds.objExists(joint):
+            return joint
+
+        cmds.warning(f"[Horse] No encuentro el joint '{key}' de la espina. "
                      f"Se usa {fallback}.")
 
         return fallback
@@ -644,9 +677,18 @@ class BuildRig(object):
             rig_name="Leg",
             side=side,
             root_instance=self.root_rig,
-            # La clavicula de la pata de delante sigue al pecho de la espina.
-            clavicule_parent=self._horse_spine_control(
-                "chest", f"{self.RIG_NAME}_chestFix_CTL"),
+            # La clavicula de la pata de delante sigue al JOINT del pecho
+            # de la espina, no a su control.
+            #
+            # El joint viaja con el final de la cadena spline, asi que respeta
+            # el stretch: con stretch=0 se planta en la longitud de reposo y
+            # las patas se quedan con el cuerpo mientras el control sigue solo.
+            # Colgandolas del control, el limite no existiria.
+            clavicule_parent=self._horse_spine_joint(
+                "chest_ctrl_jnt",
+                self._horse_spine_joint(
+                    "chest_jnt",
+                    self._horse_spine_control("chest"))),
             clavicle=True,
             hoof=True,
             scapula=self._feature_on("horse_leg", "scapula", features),
@@ -654,6 +696,18 @@ class BuildRig(object):
             # igual, pero sin el proximityPin: solo sigue a su control, sin
             # deslizarse sobre las costillas.
             scapula_surface=self._horse_thorax_surface(),
+            # COMO DESLIZA LA ESCAPULA sobre esa NURBS.
+            #   "full"    + "surface": el locator proyectado da posicion Y
+            #             orientacion al grupo del control de la escapula.
+            #             La escapula se inclina como las costillas.
+            #   "translate" + "aim": solo posicion, y la rotacion con un
+            #             aimConstraint. Para eso hay que mirar los vectores.
+            # Si la escapula sale girada, esto es lo primero que se toca.
+            scapula_slide_channels="full",
+            scapula_rotation="surface",
+            # Joint extra bajo la clavicula, en el pivote del hip, para los
+            # pesos del hombro. No entra en las cadenas ik/fk.
+            shoulder_joint=True,
             # AUTO ESCAPULA: cuando el pecho SUBE, la escapula va hacia
             # delante. Se lee el CONTROL de la espina (su translate parte de
             # cero, asi que lo que entra ya es cuanto ha subido). Sin esta
@@ -696,9 +750,16 @@ class BuildRig(object):
             side=side,
             root_instance=self.root_rig,
             # Sin clavicula, clavicule_parent es de quien cuelga el legRoot:
-            # el control de la cadera de la espina.
-            clavicule_parent=self._horse_spine_control(
-                "hip", f"{self.RIG_NAME}_localHip_CTL"),
+            # el JOINT de la pelvis de la espina. Mismo criterio que delante,
+            # todo cuelga de joints y no de controles. Aqui no hay stretch que
+            # respetar (la pelvis es la raiz), pero asi las dos patas siguen la
+            # misma regla y el dia que se toque algo no hay una excepcion.
+            clavicule_parent=self._horse_spine_joint(
+                "pelvis",
+                self._horse_spine_control("hip",
+                                          f"{self.RIG_NAME}_localHip_CTL")),
+            # (el pelvis_JNT ya sigue al hip_CTRL: aqui no hay stretch que
+            #  respetar, la pelvis es la raiz de la cadena)
             clavicle=False,
             three_bone=True,
             hoof=True,

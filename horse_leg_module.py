@@ -35,13 +35,19 @@ class LegModule(object):
                  scapula=False,
                  pv_mult=1.0,
                  scapula_surface=None,
+                 scapula_slide_channels="full",
+                 scapula_rotation="surface",
+                 scapula_aim_vector=(1, 0, 0),
+                 scapula_up_vector=(0, 1, 0),
+                 shoulder_joint=True,
                  auto_scapula_driver=None,
                  auto_scapula_driver_attr="translateY",
                  auto_scapula_axis="X",
                  clavicle=True,
                  three_bone=False,
                  hock_guide=None,
-                 pastern_joints=3):
+                 pastern_joints=3,
+                 pv_line=True):
         
         self.clavicule_start_guide = clavicule_start_guide
         self.clavicule_guide = clavicule_guide             
@@ -120,9 +126,40 @@ class LegModule(object):
         #Distancia del pole vector: proporcional a la llargada de la cama.
         #Puja el valor per allunyar-lo mes del genoll.
         self.pv_mult = pv_mult
-        #Superficie del torax per projectar l escapula (proximityPin).
+        #Superficie del torax sobre la qual LLISCA l escapula.
         #Si es None, l escapula nomes segueix el seu control.
         self.scapula_surface = scapula_surface
+
+        #LLISCAMENT DE L ESCAPULA (veure build_scapula_slide).
+        #
+        #  scapula_slide_channels
+        #     "full"       el locator escriu posicio I rotacio al grup del
+        #                  control de l escapula
+        #     "translate"  nomes la posicio; la rotacio la deixa com estigui
+        #
+        #  scapula_rotation
+        #     "surface"    la rotacio surt de la propia superficie del torax
+        #                  (la que treu el proximityPin). Es la de per
+        #                  defecte: l escapula s inclina com les costelles.
+        #     "aim"        la rotacio surt d un aimConstraint. Cal passar
+        #                  aim_target i up_object a build_scapula_slide.
+        #
+        #Els dos vectors nomes s usen amb scapula_rotation="aim".
+        self.scapula_slide_channels = scapula_slide_channels
+        self.scapula_rotation = scapula_rotation
+        self.scapula_aim_vector = tuple(scapula_aim_vector)
+        self.scapula_up_vector = tuple(scapula_up_vector)
+
+        #JOINT DE L ESPATLLA: un bind joint mes sota la clavicula, al pivot
+        #del hip i orientat com ell. No entra a la cadena ik/fk; serveix per
+        #pintar els pesos de l espatlla, que amb el joint del hip sol queda
+        #massa dur. Veure la nota al build.
+        self.shoulder_joint = shoulder_joint
+        self.shoulder_bind_jnt = None
+
+        #Els que crea el lliscament
+        self.scapula_locator = None
+        self.scapula_pin = None
 
         #AUTO ESCAPULA: control del pit (o el que sigui) que fa que la
         #clavicula vagi una mica endavant. Si es None, no es crea.
@@ -139,6 +176,11 @@ class LegModule(object):
         #manera que al rodar el casc la cuartilla baixa en ARC i no en bloc.
         #0 = no se n crea cap.
         self.pastern_joints = pastern_joints
+
+        #LINIA DEL POLE VECTOR: la ratlla visual que va del control del pole
+        #vector al genoll, per veure cap on apunta. Veure build_pv_line.
+        self.pv_line = pv_line
+        self.pv_line_curve = None
 
         self.bind_chain = []
         self.ik_chain = []
@@ -275,6 +317,77 @@ class LegModule(object):
                                  worldUpType="vector", worldUpVector=(1, 0, 0))
         cmds.delete(tmp)
 
+    def build_pv_line(self, pv_ctrl, joint, display=2):
+        """
+        La ratlla del pole vector: del seu control al genoll.
+
+        Nomes es per veure cap on apunta el pole vector. No es pot
+        seleccionar, no es pot tocar i no deforma res.
+
+        COM ES MOU, SENSE CLUSTERS
+            El que es fa normalment es un cluster per CV i constrenyir-los als
+            dos extrems. Aqui no cal: els CVs d una corba son un atribut
+            (controlPoints) i s hi pot connectar directament. Un
+            decomposeMatrix per extrem, la seva worldMatrix a dins, i la
+            translate de sortida al CV.
+
+            Dos nodes DG i cap node al DAG: res que es pugui seleccionar per
+            accident, res que surti a l outliner, i no hi ha cluster que
+            s arrossegui si algu mou el grup.
+
+        PER QUE inheritsTransform = 0
+            Els CVs reben posicions de MON. Si la corba hereta la
+            transformacio del seu pare, aquelles posicions se li tornarien a
+            aplicar i la ratlla sortiria desplacada el doble. Amb la herencia
+            apagada, el que escrius al CV es on es dibuixa.
+
+        PER QUE PENJA DEL ik_GRP
+            El pole vector nomes existeix en IK. Al ik_GRP, la ratlla s amaga
+            sola quan l animador passa a FK, sense cap connexio extra.
+
+        display: 2 = reference (es dibuixa normal pero no es selecciona),
+                 1 = template (grisa i a ratlles). Totes dues son inseleccionables.
+        """
+        p = self.prefix
+        if not (pv_ctrl and cmds.objExists(pv_ctrl)):
+            return None
+        if not (joint and cmds.objExists(joint)):
+            cmds.warning(f"[{p}] No existeix {joint}: sense ratlla de pole vector.")
+            return None
+
+        curve = cmds.curve(d=1, p=[(0, 0, 0), (0, 0, 0)],
+                           n=f"{p}_poleVectorLine_CRV")
+        cmds.delete(curve, constructionHistory=True)
+        shape = cmds.listRelatives(curve, shapes=True, fullPath=True)[0]
+
+        cmds.setAttr(f"{curve}.inheritsTransform", 0)
+
+        for index, node in enumerate((pv_ctrl, joint)):
+            dcm = cmds.createNode(
+                "decomposeMatrix",
+                n=f"{p}_poleVectorLine{index:02d}_DCM")
+            cmds.connectAttr(f"{node}.worldMatrix[0]", f"{dcm}.inputMatrix")
+            for axis, value in (("X", "xValue"), ("Y", "yValue"), ("Z", "zValue")):
+                cmds.connectAttr(f"{dcm}.outputTranslate{axis}",
+                                 f"{shape}.controlPoints[{index}].{value}")
+
+        # Inseleccionable. L override va a la SHAPE: a la transform tambe
+        # funciona, pero aleshores es propaga a qualsevol cosa que hi pengi.
+        cmds.setAttr(f"{shape}.overrideEnabled", 1)
+        cmds.setAttr(f"{shape}.overrideDisplayType", display)
+
+        # I que no es pugui tocar ni des del channel box
+        for attr in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"):
+            cmds.setAttr(f"{curve}.{attr}", lock=True, keyable=False,
+                         channelBox=False)
+
+        if self.ik_grp and cmds.objExists(self.ik_grp):
+            curve = cmds.parent(curve, self.ik_grp)[0]
+
+        self.pv_line_curve = curve
+        print(f"[{p}] Ratlla de pole vector: {pv_ctrl} -> {joint}")
+        return curve
+
     def build_auto_scapula(self, clavicule_ctrl, clavicule_gen):
         """
         Auto escapula: quan el pit PUJA, la clavicula va una mica endavant.
@@ -347,8 +460,187 @@ class LegModule(object):
         print(f"[{p}] Auto escapula: {driver}.{driver_attr} -> {sdk}.rotate{axis}")
         return clp
 
+    def build_scapula_slide(self, driver, scapula_off,
+                            aim_target=None, up_object=None):
+        """
+        L ESCAPULA LLISCA SOBRE EL TORAX.
+
+        QUE HI HAVIA ABANS I PER QUE VA FORA
+            Hi havia un joint duplicat (claviculeStartProjected_JNT) enganxat
+            a la NURBS amb un proximityPin, i aquell joint es pintava al skin.
+            O sigui que la geometria de l escapula la movia un joint que
+            l animador no veia ni podia tocar, i el control de l escapula
+            anava per un altre cantó. El profe ho va aclarir: aixo fora.
+
+        QUE HI HA ARA
+            Un LOCATOR projectat sobre la superficie del torax, i el GRUP del
+            control de l escapula seguint aquest locator.
+
+                clavicule_CTRL  (l arrel, el que mou l animador)
+                      |
+                      |  worldMatrix
+                      v
+                proximityPin  sobre el torax_NRB
+                      |
+                      |  outputMatrix -> offsetParentMatrix
+                      v
+                scapulaSlide_LOC   el punt del torax mes proper
+                      |
+                      |  constraint
+                      v
+                claviculeScapula_GRP
+                  claviculeScapula_CTRL  -> l animador encara pot corregir
+                    -> parentConstraint -> claviculeStart_bind_JNT
+
+            LA DIRECCIO IMPORTA: el locator mana sobre el control, no al
+            reves. L escapula no empeny la superficie, es la superficie la que
+            diu on pot estar l escapula. I com que el control penja del grup
+            que mou el locator, l animador segueix podent corregir a sobre
+            sense lluitar contra res.
+
+        PER QUE NO CICLA
+            El driver del pin es el clavicule_CTRL, que esta PER SOBRE del
+            grup que el locator mou. Si el driver fos el mateix control de
+            l escapula, el pin llegiria una posicio que ell mateix escriu i
+            Maya entraria en cicle.
+
+            Per aixo tampoc es pot fer l aim contra un node que pengi del
+            grup que movem. El primer muntatge apuntava a un germa de la
+            mateixa branca i feia un flip enorme en comptes de girar: no era
+            un bug de l aim, era que el target depenia del resultat.
+
+        LA ROTACIO
+            Amb scapula_rotation="surface" (per defecte) la rotacio surt del
+            propi proximityPin, que ja torna el marc de la superficie: la
+            escapula s inclina com les costelles alla on esta. Es el que te
+            mes sentit anatomicament i es el que no pot fallar, perque no
+            depen de cap target extern.
+
+            Amb "aim" es fa amb un aimConstraint contra aim_target, amb
+            worldUpType="objectrotation" i up_object com a referencia. L up ha
+            de ser el CONTROL DE LA CLAVICULA: es l unic node d aquella zona
+            que no depen del locator i que gira amb l espatlla.
+
+        AVIS
+            Aquest metode es una RECONSTRUCCIO. L arquitectura es la que es va
+            acordar, pero els vectors de l aim s han de tornar a comprovar a
+            escena: si l escapula surt girada 90 graus, es scapula_aim_vector
+            i scapula_up_vector el que s ha de tocar, no la resta.
+        """
+        p = self.prefix
+
+        if not (self.scapula_surface and cmds.objExists(self.scapula_surface)):
+            cmds.warning(f"[{p}] Sense superficie de torax: l escapula no "
+                         f"llisca, nomes segueix el seu control.")
+            return None
+        if not (driver and cmds.objExists(driver)):
+            cmds.warning(f"[{p}] Sense driver: no es monta el lliscament.")
+            return None
+        if not (scapula_off and cmds.objExists(scapula_off)):
+            cmds.warning(f"[{p}] No existeix {scapula_off}: no es monta el "
+                         f"lliscament.")
+            return None
+
+        # Comprovacio de cicle: el driver no pot penjar del grup que movem.
+        pare = driver
+        while pare:
+            if pare == scapula_off:
+                cmds.error(f"[{p}] El driver ({driver}) penja de "
+                           f"{scapula_off}. El pin llegiria una posicio que "
+                           f"ell mateix escriu: cicle garantit. Passa com a "
+                           f"driver un control de MES AMUNT.")
+            pares = cmds.listRelatives(pare, parent=True, fullPath=False)
+            pare = pares[0] if pares else None
+
+        shape = cmds.listRelatives(self.scapula_surface, s=True, ni=True, f=True)
+        shape = shape[0] if shape else self.scapula_surface
+
+        # --- grup contenidor, en identitat ---------------------------------
+        # El proximityPin treu una matriu de MON i la posem a
+        # l offsetParentMatrix. Si el locator pengés d un grup transformat,
+        # aquella transformacio se li sumaria a sobre. Amb inheritsTransform
+        # a 0 el grup no li passa res.
+        grp = f"{p}_scapulaSlide_GRP"
+        if not cmds.objExists(grp):
+            grp = cmds.group(empty=True, n=grp)
+            cmds.setAttr(f"{grp}.inheritsTransform", 0)
+            cmds.setAttr(f"{grp}.visibility", 0)
+
+        loc = cmds.spaceLocator(n=f"{p}_scapulaSlide_LOC")[0]
+        loc = cmds.parent(loc, grp)[0]
+        for attr in ("translate", "rotate"):
+            cmds.setAttr(f"{loc}.{attr}", 0, 0, 0)
+        cmds.setAttr(f"{loc}.scale", 1, 1, 1)
+
+        # --- el pin --------------------------------------------------------
+        pin = cmds.createNode("proximityPin", n=f"{p}_scapulaSlide_PXP")
+        cmds.connectAttr(f"{shape}.worldSpace[0]", f"{pin}.deformedGeometry")
+        cmds.connectAttr(f"{driver}.worldMatrix[0]", f"{pin}.inputMatrix[0]")
+        cmds.connectAttr(f"{pin}.outputMatrix[0]", f"{loc}.offsetParentMatrix")
+
+        # offsetTranslation / offsetOrientation a 0: volem el punt de la
+        # superficie tal qual, no el driver desplacat respecte d ell.
+        # coordMode 1 = parametres normalitzats (0-1), que no depenen de com
+        # estigui parametritzada la NURBS.
+        for attr, value in (("offsetTranslation", 0),
+                            ("offsetOrientation", 0),
+                            ("coordMode", 1)):
+            if cmds.attributeQuery(attr, node=pin, exists=True):
+                cmds.setAttr(f"{pin}.{attr}", value)
+
+        # --- el grup del control segueix el locator ------------------------
+        canales = (self.scapula_slide_channels or "full").lower()
+        rotacio = (self.scapula_rotation or "surface").lower()
+
+        if rotacio == "surface" and canales == "full":
+            # Posicio I orientacio del torax, d una tacada.
+            cmds.parentConstraint(loc, scapula_off, mo=True,
+                                  n=f"{p}_scapulaSlide_PAC")
+            modo = "posicio i rotacio de la superficie"
+        else:
+            cmds.pointConstraint(loc, scapula_off, mo=True,
+                                 n=f"{p}_scapulaSlide_PTC")
+            modo = "nomes posicio"
+
+            if rotacio == "aim":
+                if not (aim_target and cmds.objExists(aim_target)):
+                    cmds.warning(f"[{p}] scapula_rotation='aim' sense "
+                                 f"aim_target: l escapula no gira.")
+                elif not (up_object and cmds.objExists(up_object)):
+                    cmds.warning(f"[{p}] scapula_rotation='aim' sense "
+                                 f"up_object: l escapula no gira.")
+                else:
+                    cmds.aimConstraint(
+                        aim_target, scapula_off, mo=True,
+                        aimVector=self.scapula_aim_vector,
+                        upVector=self.scapula_up_vector,
+                        # objectrotation i no object: es fa servir l EIX up
+                        # de l objecte, no la seva posicio. Amb "object", un
+                        # up que cau a prop de la linia de l aim degenera i
+                        # el node fa la campana.
+                        worldUpType="objectrotation",
+                        worldUpVector=self.scapula_up_vector,
+                        worldUpObject=up_object,
+                        n=f"{p}_scapulaSlide_AIC")
+                    modo += f" + aim a {aim_target} (up: {up_object})"
+
+        self.scapula_locator = loc
+        self.scapula_pin = pin
+
+        print(f"[{p}] Escapula lliscant: {driver} -> {loc} -> {scapula_off} "
+              f"({modo}).")
+        return loc
+
     def build_scapula_pin(self, bind_joint):
         """
+        OBSOLET: ja NO es crida. El substitueix build_scapula_slide.
+
+        Es deixa nomes com a referencia. El problema que tenia: crea un joint
+        duplicat (projected) enganxat a la NURBS, i aquell joint es el que
+        acabava al skin. El profe va dir que aixo havia de sortir, perque la
+        geometria de l escapula l ha de moure el control de l escapula i no un
+        joint que l animador no veu.
+
         Escapula projectada sobre el torax amb UN sol node: proximityPin.
 
             superficie.worldSpace[0]   -> proximityPin.deformedGeometry
@@ -663,6 +955,30 @@ class LegModule(object):
         else:
             bind_root = b_th
 
+        # ---- JOINT DE L ESPATLLA ----
+        # Un bind joint mes sota la clavicula, al pivot del hip i orientat com
+        # ell. El mou el claviculeHip_CTRL.
+        #
+        # PER A QUE: pintar els pesos de l espatlla. Amb el joint del hip sol,
+        # la zona entre l escapula i la cama queda dura; aquest fa de
+        # transicio.
+        #
+        # ES GERMA DEL THIGH, NO FILL, i aixo no es un detall: duplicate_chain
+        # fa duplicate(bind_chain[0], rc=True), que s emporta tota la
+        # descendencia. Si pengés del thigh acabaria duplicat a les cadenes ik
+        # i fk, i els pairBlend el mourien sense que ningu ho hagi demanat.
+        b_cl_hip = None
+        if self.clavicle and self.scapula and self.shoulder_joint:
+            cmds.select(clear=True)
+            b_cl_hip = cmds.joint(n=f"{self.prefix}_claviculeHip_bind_JNT",
+                                  p=pos_th)
+            cmds.matchTransform(b_cl_hip, self.thigh_guide, rot=True, pos=True)
+            b_cl_hip = cmds.parent(b_cl_hip, c_cl)[0]
+            cmds.select(clear=True)
+            self.shoulder_bind_jnt = b_cl_hip
+            print(f"[{self.prefix}] Joint d espatlla: {b_cl_hip} "
+                  f"(germa del thigh, fora de les cadenes ik/fk)")
+
         # Duplicate chains
         def duplicate_chain(suffix):
             new_jnts = cmds.duplicate(self.bind_chain[0], rc=True)
@@ -849,6 +1165,12 @@ class LegModule(object):
             cur_tx = cmds.getAttr(f"{pv_gen}.translateX")
             cmds.setAttr(f"{pv_gen}.translateX", -cur_tx)
 
+        # La ratlla del pole vector. Va al joint del BIND i no al de la cadena
+        # ik: la cadena ik esta amagada, pero el bind es el que l animador veu,
+        # i la ratlla ha d acabar on ell veu el genoll.
+        if self.pv_line:
+            self.build_pv_line(pv_ctrl, self.bind_chain[1])
+
         # Sense clavicula el legRoot es l unic control de dalt: va al CONTROLS_GRP
         # perque es vegi tambe en mode FK (en fa de raiz)
         if self.scapula:
@@ -962,6 +1284,11 @@ class LegModule(object):
             cmds.parentConstraint(clavicule_ctrl, c_cl, mo=True)   # arrel
             cmds.parentConstraint(clavicule_start_ctrl, b_cl_start, mo=True)   # escapula
 
+            # El joint d espatlla el mou el control que apunta al hip
+            if b_cl_hip:
+                cmds.parentConstraint(clav_hip_ctrl, b_cl_hip, mo=True,
+                                      n=f"{b_cl_hip}_PAC")
+
             # Auto escapula: la clavicula acompanya la rotacio del pit
             if self.auto_scapula_driver and cmds.objExists(self.auto_scapula_driver):
                 self.build_auto_scapula(clavicule_ctrl, clavicule_gen)
@@ -969,7 +1296,19 @@ class LegModule(object):
                 cmds.warning(f"[{self.prefix}] No existeix {self.auto_scapula_driver}: "
                              f"auto escapula no creada.")
             if self.scapula_surface and cmds.objExists(self.scapula_surface):
-                self.build_scapula_pin(b_cl_start)
+                # driver = clavicule_CTRL, que esta PER SOBRE del grup que
+                # mou el locator. Amb el control de l escapula com a driver,
+                # el pin llegiria el que ell mateix escriu: cicle.
+                #
+                # aim_target i up_object nomes s usen amb
+                # scapula_rotation="aim". Es passen igualment perque canviar
+                # de mode sigui nomes canviar el parametre.
+                self.build_scapula_slide(
+                    driver=clavicule_ctrl,
+                    scapula_off=clavicule_start_gen,
+                    aim_target=clav_hip_ctrl,
+                    up_object=clavicule_ctrl,
+                )
         elif self.clavicle:
             cmds.parentConstraint(clavicule_start_ctrl, b_cl_start, mo=True)
             cmds.parentConstraint(clavicule_ctrl,       c_cl,       mo=True)

@@ -696,18 +696,6 @@ class BuildRig(object):
             # igual, pero sin el proximityPin: solo sigue a su control, sin
             # deslizarse sobre las costillas.
             scapula_surface=self._horse_thorax_surface(),
-            # COMO DESLIZA LA ESCAPULA sobre esa NURBS.
-            #   "full"    + "surface": el locator proyectado da posicion Y
-            #             orientacion al grupo del control de la escapula.
-            #             La escapula se inclina como las costillas.
-            #   "translate" + "aim": solo posicion, y la rotacion con un
-            #             aimConstraint. Para eso hay que mirar los vectores.
-            # Si la escapula sale girada, esto es lo primero que se toca.
-            scapula_slide_channels="full",
-            scapula_rotation="surface",
-            # Joint extra bajo la clavicula, en el pivote del hip, para los
-            # pesos del hombro. No entra en las cadenas ik/fk.
-            shoulder_joint=True,
             # AUTO ESCAPULA: cuando el pecho SUBE, la escapula va hacia
             # delante. Se lee el CONTROL de la espina (su translate parte de
             # cero, asi que lo que entra ya es cuanto ha subido). Sin esta
